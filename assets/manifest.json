@@ -1,0 +1,14 @@
+{
+  "slime": {
+    "base": "assets/slime/slime_sky_base.png",
+    "happy": "assets/slime/slime_sky_happy.png",
+    "tickled": "assets/slime/slime_sky_tickled.png",
+    "sleepy": "assets/slime/slime_sky_sleepy.png",
+    "surprised": "assets/slime/slime_sky_surprised.png"
+  },
+  "tiles": {
+    "floor": "assets/tiles/floor.png",
+    "wall": "assets/tiles/wall.png",
+    "object": "assets/tiles/object.png"
+  }
+}
