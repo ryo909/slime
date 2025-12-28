@@ -1,8 +1,19 @@
 /**
  * Slime Room - Main Game Logic
+ * Enhanced with Camera System, Zoom Controls, and View Improvements
  */
 
-// Constants
+// ========== CAMERA CONFIG ==========
+const CAMERA_INITIAL_ZOOM = 2.6;     // 初期ズーム倍率
+const CAMERA_ZOOM_MIN = 1.5;         // ズーム下限
+const CAMERA_ZOOM_MAX = 3.5;         // ズーム上限
+const CAMERA_SMOOTHING = 0.1;        // 追従スムージング (0.01〜1.0, 小さいほど遅延)
+const CAMERA_ZOOM_SPEED = 0.1;       // ホイールズーム速度
+
+// ========== RENDER CONFIG ==========
+const RENDER_OBJECT_TILES = false;   // objectタイル描画トグル (false=非表示で白四角対策)
+
+// ========== MAP CONFIG ==========
 const TILE_SIZE = 32;
 const MAP_COLS = 20;
 const MAP_ROWS = 14; // Matches user spec 20x14
@@ -32,43 +43,213 @@ const INITIAL_MAP = [
 const canvas = document.getElementById('gameCanvas');
 const ctx = canvas.getContext('2d');
 let slime;
+let camera;
 const assets = {
     images: {},
     manifest: null
 };
 
+// ========== CAMERA CLASS ==========
+class Camera {
+    constructor() {
+        this.x = GAME_WIDTH / 2;
+        this.y = GAME_HEIGHT / 2;
+        this.targetX = this.x;
+        this.targetY = this.y;
+        this.zoom = CAMERA_INITIAL_ZOOM;
+        this.targetZoom = this.zoom;
+    }
+
+    // Follow the slime with smoothing
+    follow(target) {
+        this.targetX = target.x + TILE_SIZE / 2;
+        this.targetY = target.y + TILE_SIZE / 2;
+    }
+
+    update() {
+        // Smooth position interpolation
+        this.x += (this.targetX - this.x) * CAMERA_SMOOTHING;
+        this.y += (this.targetY - this.y) * CAMERA_SMOOTHING;
+
+        // Smooth zoom interpolation
+        this.zoom += (this.targetZoom - this.zoom) * CAMERA_SMOOTHING;
+
+        // Clamp camera to map bounds
+        this.clampToMap();
+    }
+
+    clampToMap() {
+        // Calculate visible area in world coordinates
+        const viewWidth = canvas.width / this.zoom;
+        const viewHeight = canvas.height / this.zoom;
+
+        // Calculate min/max camera positions
+        const minX = viewWidth / 2;
+        const maxX = GAME_WIDTH - viewWidth / 2;
+        const minY = viewHeight / 2;
+        const maxY = GAME_HEIGHT - viewHeight / 2;
+
+        // Clamp position
+        if (viewWidth < GAME_WIDTH) {
+            this.x = Math.max(minX, Math.min(maxX, this.x));
+        } else {
+            this.x = GAME_WIDTH / 2; // Center if zoomed out too much
+        }
+
+        if (viewHeight < GAME_HEIGHT) {
+            this.y = Math.max(minY, Math.min(maxY, this.y));
+        } else {
+            this.y = GAME_HEIGHT / 2;
+        }
+    }
+
+    setZoom(newZoom) {
+        this.targetZoom = Math.max(CAMERA_ZOOM_MIN, Math.min(CAMERA_ZOOM_MAX, newZoom));
+    }
+
+    adjustZoom(delta) {
+        this.setZoom(this.targetZoom + delta);
+    }
+
+    // Apply camera transform to context
+    begin(ctx) {
+        ctx.save();
+        // Translate to center of canvas, then offset by camera position
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.scale(this.zoom, this.zoom);
+        ctx.translate(-this.x, -this.y);
+    }
+
+    end(ctx) {
+        ctx.restore();
+    }
+
+    // Convert screen coordinates to world coordinates
+    screenToWorld(screenX, screenY) {
+        const worldX = (screenX - canvas.width / 2) / this.zoom + this.x;
+        const worldY = (screenY - canvas.height / 2) / this.zoom + this.y;
+        return { x: worldX, y: worldY };
+    }
+}
+
+// ========== PINCH ZOOM STATE ==========
+let pinchState = {
+    active: false,
+    initialDistance: 0,
+    initialZoom: 1
+};
+
+function getTouchDistance(touches) {
+    const dx = touches[0].clientX - touches[1].clientX;
+    const dy = touches[0].clientY - touches[1].clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+}
+
 // Initialize
 function init() {
-    canvas.width = GAME_WIDTH;
-    canvas.height = GAME_HEIGHT;
+    // Set canvas size to fill container while maintaining aspect ratio
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
 
     loadAssets().then(() => {
         slime = new SlimeNPC();
+        camera = new Camera();
+
+        // Initial camera position at slime
+        camera.x = slime.x + TILE_SIZE / 2;
+        camera.y = slime.y + TILE_SIZE / 2;
+        camera.targetX = camera.x;
+        camera.targetY = camera.y;
 
         // Input Handling
         canvas.addEventListener('mousedown', handleInput);
-        canvas.addEventListener('touchstart', (e) => {
-            e.preventDefault(); // prevent scrolling
-            handleInput(e.touches[0]);
-        }, { passive: false });
+        canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
+        canvas.addEventListener('touchmove', handleTouchMove, { passive: false });
+        canvas.addEventListener('touchend', handleTouchEnd, { passive: false });
+
+        // Zoom Handling (PC: Mouse Wheel)
+        canvas.addEventListener('wheel', handleWheel, { passive: false });
 
         requestAnimationFrame(gameLoop);
     });
 }
 
+function resizeCanvas() {
+    // Maintain aspect ratio while filling available space
+    const container = document.getElementById('game-container');
+    const containerWidth = window.innerWidth;
+    const containerHeight = window.innerHeight;
+
+    // Use fixed canvas size for game, CSS will scale
+    canvas.width = GAME_WIDTH;
+    canvas.height = GAME_HEIGHT;
+
+    // Scale container to fit screen
+    const scaleX = containerWidth / GAME_WIDTH;
+    const scaleY = containerHeight / GAME_HEIGHT;
+    const scale = Math.min(scaleX, scaleY);
+
+    canvas.style.width = `${GAME_WIDTH * scale}px`;
+    canvas.style.height = `${GAME_HEIGHT * scale}px`;
+}
+
+function handleWheel(e) {
+    e.preventDefault();
+    if (!camera) return;
+
+    // Zoom in/out based on wheel direction
+    const zoomDelta = e.deltaY > 0 ? -CAMERA_ZOOM_SPEED : CAMERA_ZOOM_SPEED;
+    camera.adjustZoom(zoomDelta);
+}
+
+function handleTouchStart(e) {
+    if (e.touches.length === 2) {
+        // Pinch zoom start
+        e.preventDefault();
+        pinchState.active = true;
+        pinchState.initialDistance = getTouchDistance(e.touches);
+        pinchState.initialZoom = camera ? camera.targetZoom : CAMERA_INITIAL_ZOOM;
+    } else if (e.touches.length === 1) {
+        // Single touch - handle interaction
+        e.preventDefault();
+        handleInput(e.touches[0]);
+    }
+}
+
+function handleTouchMove(e) {
+    if (e.touches.length === 2 && pinchState.active && camera) {
+        e.preventDefault();
+        const currentDistance = getTouchDistance(e.touches);
+        const scale = currentDistance / pinchState.initialDistance;
+        camera.setZoom(pinchState.initialZoom * scale);
+    }
+}
+
+function handleTouchEnd(e) {
+    if (e.touches.length < 2) {
+        pinchState.active = false;
+    }
+}
+
 function handleInput(e) {
-    if (!slime) return;
+    if (!slime || !camera) return;
 
     const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+
+    const screenX = (e.clientX - rect.left) * scaleX;
+    const screenY = (e.clientY - rect.top) * scaleY;
+
+    // Convert screen to world coordinates
+    const worldPos = camera.screenToWorld(screenX, screenY);
 
     // Slime center
     const slimeX = slime.x + TILE_SIZE / 2;
     const slimeY = slime.y + TILE_SIZE / 2;
 
-    // Distance check (radius ~20px)
-    const dist = Math.sqrt((clickX - slimeX) ** 2 + (clickY - slimeY) ** 2);
+    // Distance check (radius ~20px in world space)
+    const dist = Math.sqrt((worldPos.x - slimeX) ** 2 + (worldPos.y - slimeY) ** 2);
 
     if (dist < TILE_SIZE) {
         slime.interact();
@@ -134,12 +315,19 @@ function gameLoop(timestamp) {
 
 function update(dt) {
     if (slime) slime.update(dt);
+    if (camera && slime) {
+        camera.follow(slime);
+        camera.update();
+    }
 }
 
 function draw() {
-    // Clear screen
-    ctx.fillStyle = '#1a1a1a'; // Fallback background
+    // Clear screen with background color
+    ctx.fillStyle = '#1a1a2e'; // Dark blue background
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Apply camera transform
+    if (camera) camera.begin(ctx);
 
     // Draw Map
     for (let y = 0; y < MAP_ROWS; y++) {
@@ -148,6 +336,19 @@ function draw() {
             const px = x * TILE_SIZE;
             const py = y * TILE_SIZE;
 
+            // Skip object tiles if toggle is off
+            if (tile === 2 && !RENDER_OBJECT_TILES) {
+                // Draw floor underneath instead
+                const floorImg = assets.images['tiles_floor'];
+                if (floorImg) {
+                    ctx.drawImage(floorImg, px, py, TILE_SIZE, TILE_SIZE);
+                } else {
+                    ctx.fillStyle = '#7f8c8d';
+                    ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+                }
+                continue;
+            }
+
             // Draw Tile
             const tileType = ['floor', 'wall', 'object'][tile];
             const imgKey = `tiles_${tileType}`;
@@ -155,25 +356,24 @@ function draw() {
             if (assets.images[imgKey]) {
                 ctx.drawImage(assets.images[imgKey], px, py, TILE_SIZE, TILE_SIZE);
             } else {
-                // Placeholder drawing
+                // Placeholder drawing (no stroke/grid lines)
                 if (tile === 0) { // Floor
-                    ctx.fillStyle = '#7f8c8d'; // Grey
+                    ctx.fillStyle = '#7f8c8d';
                     ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-                    ctx.strokeStyle = '#95a5a6';
-                    ctx.strokeRect(px, py, TILE_SIZE, TILE_SIZE);
                 } else if (tile === 1) { // Wall
-                    ctx.fillStyle = '#34495e'; // Dark Blue
-                    ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-                } else if (tile === 2) { // Object
-                    ctx.fillStyle = '#e67e22'; // Orange
+                    ctx.fillStyle = '#34495e';
                     ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
                 }
+                // Object tiles: skip if image missing (no placeholder)
             }
         }
     }
 
     // Draw Slime
     if (slime) slime.draw(ctx);
+
+    // End camera transform
+    if (camera) camera.end(ctx);
 }
 
 // --- Pathfinding & Map Helpers ---
